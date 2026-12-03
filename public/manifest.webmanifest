@@ -1,0 +1,16 @@
+{
+  "name": "GDG Stamp Tracker",
+  "short_name": "Stamp Tracker",
+  "description": "Loyalty-card stamp tracker for GDG AASTMT instructors and operations staff.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f6f8fc",
+  "theme_color": "#f6f8fc",
+  "icons": [
+    {
+      "src": "./gdg-mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
