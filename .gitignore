@@ -1,0 +1,13 @@
+node_modules/
+dist/
+dev/.data/
+.env
+.env.*
+*.local.*
+supabase/.temp/
+supabase/.branches/
+# Never commit real rosters, exports or credentials
+rosters/
+exports/
+*.roster.csv
+*-export-*.csv

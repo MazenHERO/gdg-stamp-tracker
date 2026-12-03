@@ -1,0 +1,17 @@
+{
+  "name": "gdg-stamp-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Loyalty-card stamp tracker for GDG AASTMT instructors and operations staff.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "dev": "node dev/server.mjs",
+    "test": "node --test tests/",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.0"
+  }
+}
