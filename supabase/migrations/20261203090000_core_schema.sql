@@ -1,0 +1,143 @@
+-- GDG Stamp Tracker · core schema
+-- Every stamp change is an append-only row in public.ledger. A student's total is
+-- the sum of their ledger rows, so the history always explains the total.
+-- Browsers never touch tables directly: all access goes through the role-checked
+-- functions in the next migration.
+
+create schema if not exists app_private;
+revoke all on schema app_private from public;
+
+create table public.staff (
+  user_id      uuid primary key references auth.users(id) on delete restrict,
+  email        text not null unique,
+  display_name text not null check (length(btrim(display_name)) between 1 and 80),
+  role         text not null check (role in ('instructor', 'operations')),
+  active       boolean not null default true,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now()
+);
+
+-- The loyalty-card policy shown in the app. Only one approved policy can be live.
+-- A 'demo' policy only allows awards to demo students in demo sessions.
+create table public.policies (
+  id                uuid primary key default gen_random_uuid(),
+  status            text not null check (status in ('demo', 'approved', 'retired')),
+  title             text not null check (length(btrim(title)) between 1 and 120),
+  card_wording      text not null check (length(btrim(card_wording)) > 0),  -- verbatim approved card text
+  earns_answer      text not null check (length(btrim(earns_answer)) > 0),  -- What earns a stamp?
+  limit_answer      text not null check (length(btrim(limit_answer)) > 0),  -- How many, over what period?
+  full_card_answer  text not null check (length(btrim(full_card_answer)) > 0), -- What happens when the card is full?
+  duplicate_answer  text not null check (length(btrim(duplicate_answer)) > 0), -- When do two awards count as duplicates?
+  card_size         int check (card_size between 1 and 500),
+  full_card_blocks  boolean not null default false, -- true: no award may take the total past card_size
+  session_cap       int check (session_cap between 1 and 500),
+  period_cap        int check (period_cap between 1 and 5000),
+  period_label      text,
+  period_starts_on  date,
+  period_ends_on    date,
+  approved_by       text,
+  approved_on       date,
+  published_by      uuid references public.staff(user_id),
+  published_at      timestamptz not null default now(),
+  check (period_cap is null or (period_starts_on is not null and period_ends_on is not null and period_label is not null)),
+  check (period_ends_on is null or period_starts_on is null or period_ends_on >= period_starts_on),
+  check (not full_card_blocks or card_size is not null),
+  check (status <> 'approved' or (approved_by is not null and approved_on is not null))
+);
+create unique index policies_one_approved on public.policies ((true)) where status = 'approved';
+
+create table public.award_types (
+  id             uuid primary key default gen_random_uuid(),
+  policy_id      uuid not null references public.policies(id),
+  label          text not null check (length(btrim(label)) between 1 and 80), -- what the student earned
+  description    text,
+  stamps         int not null check (stamps between 1 and 50),
+  duplicate_rule text not null check (duplicate_rule in ('once_per_session', 'once_per_period', 'unlimited')),
+  sort_order     int not null default 0,
+  unique (policy_id, label)
+);
+
+create table public.students (
+  id           uuid primary key default gen_random_uuid(),
+  -- Text, never a number, so IDs such as 00412 keep their leading zeros.
+  student_code text not null unique check (student_code ~ '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$'),
+  full_name    text not null check (length(btrim(full_name)) between 1 and 120),
+  is_demo      boolean not null default false,
+  active       boolean not null default true,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now()
+);
+create index students_name_lower on public.students (lower(full_name));
+
+create table public.sessions (
+  id           uuid primary key default gen_random_uuid(),
+  title        text not null check (length(btrim(title)) between 1 and 120),
+  session_date date not null,
+  is_demo      boolean not null default false,
+  status       text not null default 'open' check (status in ('open', 'closed')),
+  created_by   uuid not null references public.staff(user_id),
+  created_at   timestamptz not null default now()
+);
+
+create table public.session_instructors (
+  session_id  uuid not null references public.sessions(id) on delete cascade,
+  staff_id    uuid not null references public.staff(user_id),
+  assigned_by uuid not null references public.staff(user_id),
+  assigned_at timestamptz not null default now(),
+  primary key (session_id, staff_id)
+);
+
+create table public.ledger (
+  id            uuid primary key default gen_random_uuid(),
+  request_id    uuid not null unique, -- generated by the device before sending; makes retries safe
+  student_id    uuid not null references public.students(id),
+  kind          text not null check (kind in ('opening_balance', 'award', 'correction')),
+  stamps        int not null,
+  balance_after int not null,
+  session_id    uuid references public.sessions(id),
+  award_type_id uuid references public.award_types(id),
+  policy_id     uuid references public.policies(id),
+  label         text not null, -- snapshot of what was earned / corrected
+  corrects_id   uuid unique references public.ledger(id),
+  reason        text,
+  note          text,
+  verified_on   date,
+  created_by    uuid not null references public.staff(user_id),
+  created_at    timestamptz not null default clock_timestamp(),
+  constraint ledger_award_shape check (kind <> 'award' or (session_id is not null and award_type_id is not null and stamps > 0)),
+  constraint ledger_opening_shape check (kind <> 'opening_balance' or (stamps >= 0 and verified_on is not null and length(btrim(coalesce(note, ''))) > 0)),
+  constraint ledger_correction_shape check (kind <> 'correction' or (corrects_id is not null and stamps <> 0 and length(btrim(coalesce(reason, ''))) > 0))
+);
+create index ledger_student_time on public.ledger (student_id, created_at, id);
+create index ledger_session on public.ledger (session_id, created_at);
+
+create table public.audit_log (
+  id         bigint generated always as identity primary key,
+  actor      uuid not null references public.staff(user_id),
+  action     text not null,
+  details    jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+-- The ledger is append-only: mistakes are fixed with correction rows, never edits.
+create function app_private.ledger_is_append_only() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  raise exception 'Stamp history cannot be edited or deleted. Record a correction instead.';
+end $$;
+create trigger ledger_no_update before update or delete on public.ledger
+  for each row execute function app_private.ledger_is_append_only();
+create trigger audit_no_update before update or delete on public.audit_log
+  for each row execute function app_private.ledger_is_append_only();
+
+-- Deny-by-default: RLS on with no policies, and no table grants for API roles.
+alter table public.staff enable row level security;
+alter table public.policies enable row level security;
+alter table public.award_types enable row level security;
+alter table public.students enable row level security;
+alter table public.sessions enable row level security;
+alter table public.session_instructors enable row level security;
+alter table public.ledger enable row level security;
+alter table public.audit_log enable row level security;
+revoke all on all tables in schema public from public, anon, authenticated;
+revoke all on all sequences in schema public from public, anon, authenticated;
