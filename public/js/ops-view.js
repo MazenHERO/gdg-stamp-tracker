@@ -9,7 +9,15 @@ import {
 import { buildRoster, toCsv } from './csv.js';
 import { newRequestId, submitWrite } from './recovery.js';
 
-export function createOpsView({ container, api, pending, showToast, openUndoModal, openModal, closeModal, onPendingChange }) {
+export function createOpsView({ container, api, pending, hubUrl, showToast, openUndoModal, openModal, closeModal, onForbidden, onPendingChange }) {
+  const isForbidden = error => Boolean(error && (error.status === 403 || error.hint === 'forbidden'));
+  async function handleForbiddenIfNeeded(error) {
+    if (isForbidden(error) && onForbidden) {
+      await onForbidden(error);
+      return true;
+    }
+    return false;
+  }
   let currentSection = 'roster';
   let rosterQuery = '';
   let includeInactive = false;
@@ -128,6 +136,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
         });
       });
     } catch (error) {
+      if (await handleForbiddenIfNeeded(error)) return;
       if (!disposed) listEl.innerHTML = `<p class="small" style="color:var(--danger-ink)">${escapeHtml(error.message)}</p>`;
     }
   }
@@ -141,6 +150,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
       if (disposed) return;
       renderStudentDetail(panel);
     } catch (error) {
+      if (await handleForbiddenIfNeeded(error)) return;
       if (!disposed) panel.innerHTML = `<p class="small" style="color:var(--danger-ink)">${escapeHtml(error.message)}</p>`;
     }
   }
@@ -282,6 +292,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
         showToast(`Opening balance saved: ${student.full_name} → ${outcome.result.after} ${pluralStamps(outcome.result.after)}.`);
         await Promise.all([loadStudentDetail(student.id), loadRosterList()]);
       } else if (outcome.status === 'rejected') {
+        if (await handleForbiddenIfNeeded(outcome.error)) return;
         showToast(outcome.error.message, { error: true });
       } else {
         showToast('Connection lost — use Check status at the top when back online.', { error: true });
@@ -333,6 +344,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
           await loadRosterList();
           if (selectedStudentId === saved.id) await loadStudentDetail(saved.id);
         } catch (error) {
+          if (await handleForbiddenIfNeeded(error)) return;
           errEl.textContent = error.message;
         }
       });
@@ -398,6 +410,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
         await loadRosterList();
         if (selectedStudentId) await loadStudentDetail(selectedStudentId);
       } catch (error) {
+        if (await handleForbiddenIfNeeded(error)) return;
         showToast(error.message, { error: true });
         confirmBtn.disabled = false;
       }
@@ -457,6 +470,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
           </div>
         `;
       } catch (error) {
+        if (await handleForbiddenIfNeeded(error)) return;
         previewArea.innerHTML = `<div class="banner danger">${escapeHtml(error.message)}</div>`;
       }
     }
@@ -479,6 +493,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
       downloadCsv(`gdg-stamp-totals-${todayCairo()}.csv`, csv);
       showToast(`Exported ${(rows || []).length} student total(s).`);
     } catch (error) {
+      if (await handleForbiddenIfNeeded(error)) return;
       showToast(error.message, { error: true });
     }
   }
@@ -542,6 +557,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
         showToast('Demo roster and demo session are ready.');
         await loadSessionsList();
       } catch (error) {
+        if (await handleForbiddenIfNeeded(error)) return;
         showToast(error.message, { error: true });
       }
     });
@@ -561,6 +577,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
         form.querySelector('[name="session_date"]').value = todayCairo();
         await loadSessionsList();
       } catch (error) {
+        if (await handleForbiddenIfNeeded(error)) return;
         showToast(error.message, { error: true });
       }
     });
@@ -629,6 +646,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
             });
             await loadSessionsList();
           } catch (error) {
+            if (await handleForbiddenIfNeeded(error)) return;
             showToast(error.message, { error: true });
           }
         });
@@ -648,11 +666,13 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
             });
           } catch (error) {
             cb.checked = !cb.checked;
+            if (await handleForbiddenIfNeeded(error)) return;
             showToast(error.message, { error: true });
           }
         });
       });
     } catch (error) {
+      if (await handleForbiddenIfNeeded(error)) return;
       if (!disposed) listEl.innerHTML = `<p class="small" style="color:var(--danger-ink)">${escapeHtml(error.message)}</p>`;
     }
   }
@@ -679,6 +699,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
       downloadCsv(`gdg-activity-${slug || 'session'}-${todayCairo()}.csv`, csv);
       showToast(`Exported ${(rows || []).length} activity row(s).`);
     } catch (error) {
+      if (await handleForbiddenIfNeeded(error)) return;
       showToast(error.message, { error: true });
     }
   }
@@ -686,12 +707,30 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
   // ───────────────────────── STAFF ACCESS ─────────────────────────
 
   async function renderStaffSection() {
+    const rawHub = hubUrl || globalThis.STAMP_TRACKER_CONFIG?.hubUrl || 'https://mazenhero.github.io/gdg-aastmt-hub/';
+    let manageInstructorsUrl;
+    try {
+      const parsed = new URL(rawHub);
+      parsed.hash = '#manage-instructors';
+      manageInstructorsUrl = parsed.toString();
+    } catch {
+      manageInstructorsUrl = `${String(rawHub).replace(/#.*$/, '')}#manage-instructors`;
+    }
+
     container.innerHTML = `
       <div class="stack">
+        <div class="banner">
+          <span>
+            <strong>Manage instructors in GDG Hub:</strong>
+            Invite new staff, assign tracks or sessions, and revoke access from the shared Hub.
+          </span>
+          <a class="btn primary small-btn" href="${escapeHtml(manageInstructorsUrl)}">Manage instructors</a>
+        </div>
+
         <section class="panel">
           <h2>Staff Access &amp; Roles</h2>
           <p class="muted small" style="margin:4px 0 12px">
-            Roles are enforced by the database. Invite a new person's email in Supabase Auth first, then grant their role here.
+            Roles are enforced by the database. Invite new staff from the shared Hub first, or update existing staff roles here.
           </p>
           <form id="staff-form" class="stack">
             <div class="grid-2">
@@ -743,6 +782,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
         form.querySelector('[name="active"]').checked = true;
         await loadStaffList();
       } catch (error) {
+        if (await handleForbiddenIfNeeded(error)) return;
         showToast(error.message, { error: true });
       }
     });
@@ -781,6 +821,7 @@ export function createOpsView({ container, api, pending, showToast, openUndoModa
           });
         });
       } catch (error) {
+        if (await handleForbiddenIfNeeded(error)) return;
         if (!disposed) listEl.innerHTML = `<p class="small" style="color:var(--danger-ink)">${escapeHtml(error.message)}</p>`;
       }
     }

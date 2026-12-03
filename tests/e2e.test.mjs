@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { startDevServer, DEV_PASSWORD } from '../dev/server.mjs';
-import { createClient } from '../public/js/api.js';
+import { buildHubSignInUrl, createClient } from '../public/js/api.js';
 import { createPendingStore, submitWrite } from '../public/js/recovery.js';
 import { formatAwardSummary } from '../public/js/state.js';
 
@@ -221,4 +221,48 @@ test('CSV import over HTTP preserves leading zeros, flags duplicates, and keeps 
   const hist = await opsClient.rpc('student_history', { p_student_id: student.id });
   assert.equal(hist.total, 3);
   assert.equal(hist.student.full_name, 'Nourhan Ali Hassan');
+});
+
+test('buildHubSignInUrl constructs Hub sign-in redirect and strips hash and auth tokens from returnTo', () => {
+  const sessionId = '11111111-2222-4333-8444-555555555555';
+  const url = buildHubSignInUrl(
+    'https://mazenhero.github.io/gdg-aastmt-hub/',
+    `https://mazenhero.github.io/gdg-stamp-tracker/?session=${sessionId}&access_token=leak#access_token=secret&type=invite`,
+  );
+  const parsed = new URL(url);
+  assert.equal(parsed.origin + parsed.pathname, 'https://mazenhero.github.io/gdg-aastmt-hub/');
+  assert.equal(parsed.searchParams.get('signin'), '1');
+  assert.equal(
+    parsed.searchParams.get('returnTo'),
+    `https://mazenhero.github.io/gdg-stamp-tracker/?session=${sessionId}`,
+  );
+  assert.equal(parsed.hash, '');
+});
+
+test('cross-tab signOut clears gdg-aastmt-hub:auth-session-v1 and legacy keys and notifies other tabs', async () => {
+  const sharedStorage = memoryStorage();
+  const tab1 = createClient({ url: baseUrl, key: DEV_KEY, storage: sharedStorage });
+  await tab1.signIn('instructor@gdg.test', DEV_PASSWORD);
+
+  assert.ok(sharedStorage.getItem('gdg-aastmt-hub:auth-session-v1'));
+  sharedStorage.setItem('gdg-stamp-tracker:auth', '{"legacy":true}');
+  sharedStorage.setItem('gdg-attendance-tracker:auth', '{"legacy":true}');
+
+  const tab2 = createClient({ url: baseUrl, key: DEV_KEY, storage: sharedStorage });
+  assert.ok(tab2.session?.access_token);
+
+  const observed = [];
+  tab2.onChange(next => observed.push(next));
+
+  await tab1.signOut();
+  // Allow BroadcastChannel message delivery across tabs in the event loop.
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  assert.equal(sharedStorage.getItem('gdg-aastmt-hub:auth-session-v1'), null);
+  assert.equal(sharedStorage.getItem('gdg-stamp-tracker:auth'), null);
+  assert.equal(sharedStorage.getItem('gdg-attendance-tracker:auth'), null);
+  assert.equal(tab1.session, null);
+  assert.equal(tab2.session, null);
+  assert.deepEqual(observed, [null]);
+  await assert.rejects(tab2.rpc('whoami'), err => err.auth && err.status === 401);
 });

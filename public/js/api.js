@@ -10,7 +10,38 @@ export class ApiError extends Error {
   }
 }
 
-const SESSION_KEY = 'gdg-stamp-tracker:auth';
+const SESSION_KEY = 'gdg-aastmt-hub:auth-session-v1';
+const LEGACY_SESSION_KEYS = ['gdg-stamp-tracker:auth', 'gdg-attendance-tracker:auth'];
+const AUTH_CHANNEL_NAME = 'gdg-aastmt-hub-auth';
+const DEFAULT_HUB_URL = 'https://mazenhero.github.io/gdg-aastmt-hub/';
+
+export function buildHubSignInUrl(hubUrl, returnUrl) {
+  let target;
+  try {
+    target = new URL(hubUrl || DEFAULT_HUB_URL);
+  } catch {
+    target = new URL(DEFAULT_HUB_URL);
+  }
+  target.hash = '';
+  let cleanReturn = '';
+  if (returnUrl) {
+    try {
+      const parsed = new URL(String(returnUrl), target.origin);
+      parsed.hash = '';
+      for (const param of ['access_token', 'refresh_token', 'token_hash', 'code']) {
+        parsed.searchParams.delete(param);
+      }
+      cleanReturn = parsed.toString();
+    } catch {
+      cleanReturn = String(returnUrl).split('#')[0];
+    }
+  }
+  target.searchParams.set('signin', '1');
+  if (cleanReturn) {
+    target.searchParams.set('returnTo', cleanReturn);
+  }
+  return target.toString();
+}
 
 export function createClient({ url, key, storage = globalThis.localStorage, fetchImpl = globalThis.fetch?.bind(globalThis), timeoutMs = 12000 }) {
   const base = String(url || '').replace(/\/+$/, '');
@@ -18,13 +49,100 @@ export function createClient({ url, key, storage = globalThis.localStorage, fetc
   let refreshing = null;
   const listeners = new Set();
 
-  function readSession() {
-    try { return JSON.parse(storage?.getItem(SESSION_KEY) || 'null'); } catch { return null; }
+  let channel = null;
+  try {
+    if (typeof globalThis.BroadcastChannel === 'function') {
+      channel = new globalThis.BroadcastChannel(AUTH_CHANNEL_NAME);
+      channel.unref?.();
+    }
+  } catch {
+    channel = null;
   }
-  function writeSession(next) {
-    session = next;
-    try { next ? storage?.setItem(SESSION_KEY, JSON.stringify(next)) : storage?.removeItem(SESSION_KEY); } catch { /* private mode */ }
+
+  function readSession() {
+    try {
+      const raw = storage?.getItem(SESSION_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed) return parsed;
+      }
+      const legacyRaw = storage?.getItem('gdg-stamp-tracker:auth');
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        if (legacy) {
+          try {
+            storage?.setItem(SESSION_KEY, JSON.stringify(legacy));
+            storage?.removeItem('gdg-stamp-tracker:auth');
+          } catch { /* private mode */ }
+          return legacy;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearStoredSessions() {
+    try { storage?.removeItem(SESSION_KEY); } catch { /* private mode */ }
+    for (const legacyKey of LEGACY_SESSION_KEYS) {
+      try { storage?.removeItem(legacyKey); } catch { /* private mode */ }
+    }
+  }
+
+  function notifyListeners() {
     listeners.forEach(fn => fn(session));
+  }
+
+  function applyExternalSession(next) {
+    const prevKey = session ? `${session.access_token || ''}:${session.refresh_token || ''}:${session.expires_at || ''}` : '';
+    const nextKey = next ? `${next.access_token || ''}:${next.refresh_token || ''}:${next.expires_at || ''}` : '';
+    if (prevKey === nextKey && Boolean(session) === Boolean(next)) return;
+    session = next;
+    notifyListeners();
+  }
+
+  function writeSession(next, { broadcastType } = {}) {
+    session = next;
+    if (next) {
+      try { storage?.setItem(SESSION_KEY, JSON.stringify(next)); } catch { /* private mode */ }
+      if (broadcastType && channel) {
+        try { channel.postMessage({ type: broadcastType }); } catch { /* private mode */ }
+      }
+    } else {
+      clearStoredSessions();
+      if (channel) {
+        try { channel.postMessage({ type: 'signout' }); } catch { /* private mode */ }
+      }
+    }
+    notifyListeners();
+  }
+
+  if (channel) {
+    channel.addEventListener('message', event => {
+      const msg = event?.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'signout') {
+        clearStoredSessions();
+        applyExternalSession(null);
+      } else if (msg.type === 'session' || msg.type === 'refresh' || msg.type === 'token_refresh' || msg.type === 'signin') {
+        const next = readSession() ?? (msg.session && storage === globalThis.localStorage ? msg.session : null);
+        applyExternalSession(next);
+      }
+    });
+  }
+
+  if (typeof globalThis.window?.addEventListener === 'function') {
+    globalThis.window.addEventListener('storage', event => {
+      if (event.key !== SESSION_KEY && event.key !== null) return;
+      let next = null;
+      if (event.key === null) {
+        next = readSession();
+      } else if (event.newValue) {
+        try { next = JSON.parse(event.newValue); } catch { next = null; }
+      }
+      applyExternalSession(next);
+    });
   }
 
   async function send(path, { method = 'POST', body, token } = {}) {
@@ -60,12 +178,38 @@ export function createClient({ url, key, storage = globalThis.localStorage, fetc
     return data;
   }
 
-  async function refresh() {
+  async function refresh(failedToken = null) {
     if (!session?.refresh_token) throw new ApiError('Please sign in again.', { auth: true, status: 401 });
-    refreshing ??= send('/auth/v1/token?grant_type=refresh_token', { body: { refresh_token: session.refresh_token } })
-      .then(next => { writeSession(normalize(next)); return session; })
-      .catch(error => { if (!error.network) writeSession(null); throw error.network ? error : new ApiError('Please sign in again.', { auth: true, status: 401 }); })
-      .finally(() => { refreshing = null; });
+    const runRefresh = async () => {
+      const latest = readSession();
+      if (latest?.access_token && latest?.refresh_token) {
+        const stillValid = latest.expires_at - 60 >= Date.now() / 1000;
+        const alreadyRotated = latest.refresh_token !== session?.refresh_token || (failedToken && latest.access_token !== failedToken);
+        if (alreadyRotated && stillValid) {
+          applyExternalSession(latest);
+          return session;
+        }
+      }
+      const refreshToken = latest?.refresh_token || session?.refresh_token;
+      if (!refreshToken) throw new ApiError('Please sign in again.', { auth: true, status: 401 });
+      try {
+        const next = await send('/auth/v1/token?grant_type=refresh_token', { body: { refresh_token: refreshToken } });
+        writeSession(normalize(next), { broadcastType: 'refresh' });
+        return session;
+      } catch (error) {
+        if (!error.network) writeSession(null);
+        throw error.network ? error : new ApiError('Please sign in again.', { auth: true, status: 401 });
+      }
+    };
+    const withLock = () => {
+      try {
+        if (typeof globalThis.navigator?.locks?.request === 'function') {
+          return globalThis.navigator.locks.request('gdg-aastmt-hub-refresh', runRefresh);
+        }
+      } catch { /* locks unavailable */ }
+      return runRefresh();
+    };
+    refreshing ??= withLock().finally(() => { refreshing = null; });
     return refreshing;
   }
 
@@ -121,11 +265,12 @@ export function createClient({ url, key, storage = globalThis.localStorage, fetc
     },
 
     async rpc(fn, args = {}) {
+      const usedToken = await token();
       try {
-        return await send(`/rest/v1/rpc/${fn}`, { body: args, token: await token() });
+        return await send(`/rest/v1/rpc/${fn}`, { body: args, token: usedToken });
       } catch (error) {
         if (error.status !== 401 || error.network) throw error;
-        await refresh(); // expired token: refresh once and repeat (safe: writes carry request ids)
+        await refresh(usedToken); // expired token: refresh once and repeat (safe: writes carry request ids)
         return send(`/rest/v1/rpc/${fn}`, { body: args, token: session.access_token });
       }
     },

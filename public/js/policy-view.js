@@ -6,7 +6,7 @@ const DUP_LABELS = {
   unlimited: 'No duplicate limit',
 };
 
-export function renderPolicyView({ container, policy, me, api, onPolicyUpdated, showToast }) {
+export function renderPolicyView({ container, policy, me, api, onPolicyUpdated, onForbidden, showToast }) {
   if (!policy) {
     container.innerHTML = `<section class="panel"><h2>Policy unavailable</h2><p class="muted">Could not load the chapter loyalty-card rules.</p></section>`;
     return;
@@ -198,6 +198,10 @@ export function renderPolicyView({ container, policy, me, api, onPolicyUpdated, 
       showToast('Approved chapter rules published. Live awards are now enabled.');
       await onPolicyUpdated(updated);
     } catch (error) {
+      if ((error.status === 403 || error.hint === 'forbidden') && onForbidden) {
+        await onForbidden(error);
+        return;
+      }
       statusEl.textContent = error.message;
       showToast(error.message, { error: true });
     } finally {

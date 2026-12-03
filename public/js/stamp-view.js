@@ -8,7 +8,8 @@ import {
 } from './state.js';
 import { newRequestId, submitWrite } from './recovery.js';
 
-export function createStampView({ container, api, pending, policy, workspace, showToast, openUndoModal, onPendingChange }) {
+export function createStampView({ container, api, pending, policy, workspace, showToast, openUndoModal, onForbidden, onPendingChange }) {
+  const isForbidden = err => Boolean(err && (err.status === 403 || err.hint === 'forbidden'));
   let sessions = [];
   let searchResults = [];
   let activeCard = null;
@@ -148,10 +149,12 @@ export function createStampView({ container, api, pending, policy, workspace, sh
       renderResults();
     } catch (error) {
       if (disposed) return;
-      if (!error.network) {
-        renderResults(error.message);
-      } else {
+      if (error.network) {
         showToast('Connection offline — keeping last search results.', { error: true });
+      } else if (isForbidden(error) && onForbidden) {
+        await onForbidden(error);
+      } else {
+        renderResults(error.message);
       }
     }
   }
@@ -175,6 +178,8 @@ export function createStampView({ container, api, pending, policy, workspace, sh
         // Keep the currently visible card intact if the connection dropped.
         if (activeCard) renderCard();
         showToast('Offline — showing last loaded student card.', { error: true });
+      } else if (isForbidden(error) && onForbidden) {
+        await onForbidden(error);
       } else {
         cardPanel.hidden = false;
         cardPanel.innerHTML = `<p class="muted">${escapeHtml(error.message)}</p>`;
@@ -319,6 +324,10 @@ export function createStampView({ container, api, pending, policy, workspace, sh
           });
           await refreshAfterWrite();
         } else if (outcome.status === 'rejected') {
+          if (isForbidden(outcome.error) && onForbidden) {
+            await onForbidden(outcome.error);
+            return;
+          }
           showToast(outcome.error.message, { error: true });
           await refreshAfterWrite();
         } else {
@@ -347,7 +356,17 @@ export function createStampView({ container, api, pending, policy, workspace, sh
       sessions = list || [];
       if (sessions.length && !sessions.some(s => s.id === workspace.sessionId)) {
         workspace.sessionId = sessions[0].id;
-        workspaceStore.save({ sessionId: workspace.sessionId });
+        workspace.studentId = '';
+        activeCard = null;
+        workspaceStore.save({ sessionId: workspace.sessionId, studentId: '' });
+      } else if (!sessions.length) {
+        workspace.sessionId = '';
+        workspace.studentId = '';
+        activeCard = null;
+        searchResults = [];
+        workspaceStore.save({ sessionId: '', studentId: '' });
+        cardPanel.hidden = true;
+        renderResults();
       }
       renderSessionOptions();
       if (workspace.query.trim()) await runSearch(workspace.query);
@@ -357,6 +376,8 @@ export function createStampView({ container, api, pending, policy, workspace, sh
       if (error.network) {
         showToast('Connection offline — keeping current session and student.', { error: true });
         renderSessionOptions();
+      } else if (isForbidden(error) && onForbidden) {
+        await onForbidden(error);
       } else {
         sessionHint.textContent = error.message;
       }

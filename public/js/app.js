@@ -1,4 +1,4 @@
-import { createClient } from './api.js';
+import { buildHubSignInUrl, createClient } from './api.js';
 import { checkPending, createPendingStore, newRequestId, submitWrite } from './recovery.js';
 import { escapeHtml, formatAwardSummary, pluralStamps, workspaceStore } from './state.js';
 import { renderPolicyView } from './policy-view.js';
@@ -93,27 +93,68 @@ if (!config.supabaseUrl || !config.supabaseKey) {
   bootApp();
 }
 
+const DEFAULT_HUB_URL = 'https://mazenhero.github.io/gdg-aastmt-hub/';
+const hubBaseUrl = () => config.hubUrl || DEFAULT_HUB_URL;
+const isForbiddenError = error => Boolean(error && (error.status === 403 || error.hint === 'forbidden'));
+const isMissingRpcError = error => Boolean(error && (error.status === 404 || error.code === 'PGRST202'));
+
 function bootApp() {
   const api = createClient({ url: config.supabaseUrl, key: config.supabaseKey });
   const pending = createPendingStore();
   const workspace = workspaceStore.load();
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const requestedSessionId = (urlParams.get('session') || '').trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedSessionId)) {
+    workspace.sessionId = requestedSessionId;
+    workspace.tab = 'stamp';
+    workspaceStore.save({ sessionId: requestedSessionId, tab: 'stamp' });
+  }
+
   let me = null;
   let policy = null;
   let activeView = null;
   let opsViewInstance = null;
+  let hasActiveAuthScreen = false;
+  let signingInLocally = false;
+  let checkingAccess = null;
   let online = navigator.onLine !== false;
   let pendingNotes = new Map(); // requestId -> 'not_saved' | 'unknown'
   let authLinkNotice = '';
   let mustSetPassword = false;
 
-  // Handle invite / password-recovery tokens if Supabase redirected here.
+  // Safety net for legacy Supabase redirects with hash tokens.
   if (window.location.hash) {
-    const consumed = api.consumeUrlSession(window.location.hash);
-    if (consumed?.error) authLinkNotice = consumed.error;
-    else if (consumed?.type === 'invite' || consumed?.type === 'recovery') mustSetPassword = true;
-    try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch { /* ignore */ }
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    if (hashParams.has('access_token') || hashParams.has('error_description')) {
+      const consumed = api.consumeUrlSession(window.location.hash);
+      try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch { /* ignore */ }
+      if (consumed?.error) {
+        authLinkNotice = consumed.error;
+      } else if (consumed?.type === 'invite') {
+        if (config.environment !== 'Local dev') {
+          const acceptUrl = new URL(hubBaseUrl());
+          acceptUrl.hash = '';
+          acceptUrl.searchParams.set('acceptInvite', '1');
+          try { window.location.replace(acceptUrl.toString()); } catch { /* ignore */ }
+          return;
+        }
+        mustSetPassword = true;
+      } else if (consumed?.type === 'recovery') {
+        mustSetPassword = true;
+      }
+    }
   }
+
+  api.onChange(nextSession => {
+    if (!nextSession) {
+      if (me || hasActiveAuthScreen) handleSignedOut();
+      return;
+    }
+    if (!signingInLocally && !me && !hasActiveAuthScreen) {
+      loadAuthenticatedApp();
+    }
+  });
 
   window.addEventListener('online', () => {
     online = true;
@@ -178,8 +219,12 @@ function bootApp() {
       activeView?.refresh?.();
     } else if (res.status === 'rejected') {
       pendingNotes.delete(requestId);
-      showToast(res.error.message, { error: true });
       renderBanners();
+      if (isForbiddenError(res.error)) {
+        await handleForbidden(res.error);
+      } else {
+        showToast(res.error.message, { error: true });
+      }
     } else {
       pendingNotes.set(requestId, res.status);
       renderBanners();
@@ -198,8 +243,12 @@ function bootApp() {
       activeView?.refresh?.();
     } else if (res.status === 'rejected') {
       pendingNotes.delete(requestId);
-      showToast(res.error.message, { error: true });
       renderBanners();
+      if (isForbiddenError(res.error)) {
+        await handleForbidden(res.error);
+      } else {
+        showToast(res.error.message, { error: true });
+      }
     } else {
       pendingNotes.set(requestId, res.status);
       renderBanners();
@@ -259,7 +308,12 @@ function bootApp() {
           showToast(`Correction saved: ${formatAwardSummary(outcome.result)}`);
           if (onDone) await onDone();
         } else if (outcome.status === 'rejected') {
-          errEl.textContent = outcome.error.message;
+          if (isForbiddenError(outcome.error)) {
+            closeModal();
+            await handleForbidden(outcome.error);
+          } else {
+            errEl.textContent = outcome.error.message;
+          }
         } else {
           closeModal();
           showToast('Connection lost — check status above before retrying.', { error: true });
@@ -281,12 +335,7 @@ function bootApp() {
     `;
     headerUserEl.querySelector('#sign-out-btn').addEventListener('click', async () => {
       await api.signOut();
-      me = null;
-      policy = null;
-      activeView?.destroy?.();
-      activeView = null;
-      opsViewInstance = null;
-      renderSignIn();
+      handleSignedOut();
     });
   }
 
@@ -348,6 +397,7 @@ function bootApp() {
         workspace,
         showToast,
         openUndoModal,
+        onForbidden: handleForbidden,
         onPendingChange: async () => renderBanners(),
       });
     } else if (tab === 'rules') {
@@ -357,6 +407,7 @@ function bootApp() {
         me,
         api,
         showToast,
+        onForbidden: handleForbidden,
         onPolicyUpdated: async updated => {
           policy = updated;
           renderBanners();
@@ -370,10 +421,12 @@ function bootApp() {
         pending,
         me,
         policy,
+        hubUrl: hubBaseUrl(),
         showToast,
         openUndoModal,
         openModal,
         closeModal,
+        onForbidden: handleForbidden,
         onPendingChange: async () => renderBanners(),
       });
       activeView = opsViewInstance;
@@ -461,12 +514,15 @@ function bootApp() {
       const btn = form.querySelector('button[type="submit"]');
       btn.disabled = true;
       try {
+        signingInLocally = true;
         await api.signIn(String(fd.get('email') || ''), String(fd.get('password') || ''));
         authLinkNotice = '';
         await loadAuthenticatedApp();
       } catch (error) {
         errEl.textContent = error.message;
         btn.disabled = false;
+      } finally {
+        signingInLocally = false;
       }
     });
 
@@ -492,9 +548,127 @@ function bootApp() {
     });
   }
 
+  function clearActiveState() {
+    me = null;
+    policy = null;
+    hasActiveAuthScreen = false;
+    activeView?.destroy?.();
+    activeView = null;
+    opsViewInstance = null;
+    closeModal();
+    renderHeaderUser();
+    renderNav();
+    renderBanners();
+  }
+
+  function handleSignedOut(errorBanner = '') {
+    clearActiveState();
+    if (config.environment !== 'Local dev') {
+      redirectToHubSignIn();
+    } else {
+      renderSignIn(errorBanner);
+    }
+  }
+
+  function redirectToHubSignIn() {
+    navEl.hidden = true;
+    renderHeaderUser();
+    renderBanners();
+    const signInUrl = buildHubSignInUrl(hubBaseUrl(), window.location.href);
+    mainEl.innerHTML = `
+      <section class="panel auth-card stack">
+        <div class="spectrum" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <h1>Redirecting to GDG Hub sign-in...</h1>
+        <p class="muted small">Sign in once through the shared GDG AASTMT Hub to continue to Stamp Tracker.</p>
+        <div class="row-wrap">
+          <a class="btn primary" href="${escapeHtml(signInUrl)}">Continue to GDG Hub sign-in</a>
+        </div>
+      </section>
+    `;
+    if (!config.noRedirect) {
+      try { window.location.replace(signInUrl); } catch { /* ignore */ }
+    }
+  }
+
+  function renderNoStaffAccess(access = null, reasonBanner = '') {
+    clearActiveState();
+    hasActiveAuthScreen = true;
+    const displayName = access?.display_name || api.session?.user?.email || 'Signed-in user';
+    const email = access?.email || api.session?.user?.email || '';
+    const hubUrl = hubBaseUrl();
+    mainEl.innerHTML = `
+      <section class="panel auth-card stack">
+        <div class="spectrum" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <h1>No staff access assigned</h1>
+        <p class="muted small">
+          Signed in as <strong>${escapeHtml(displayName)}</strong>${email && email !== displayName ? ` (${escapeHtml(email)})` : ''}.
+        </p>
+        ${reasonBanner ? `<div class="banner warn">${escapeHtml(reasonBanner)}</div>` : ''}
+        <p class="muted">
+          Your account does not currently have Stamp Tracker access or any assigned open sessions. Ask Operations to invite or assign you from the Hub.
+        </p>
+        <div class="row-wrap">
+          <a class="btn primary" href="${escapeHtml(hubUrl)}">Back to Hub</a>
+          <button type="button" id="no-access-sign-out" class="secondary">Sign out</button>
+        </div>
+      </section>
+    `;
+    mainEl.querySelector('#no-access-sign-out').addEventListener('click', async () => {
+      await api.signOut();
+      handleSignedOut();
+    });
+  }
+
+  async function fetchHubAccess() {
+    try {
+      return await api.rpc('my_hub_access');
+    } catch (error) {
+      if (isMissingRpcError(error)) return null;
+      throw error;
+    }
+  }
+
+  async function handleForbidden(error) {
+    showToast(error?.message || 'Your access changed.', { error: true });
+    if (checkingAccess) return checkingAccess;
+    checkingAccess = (async () => {
+      try {
+        const access = await fetchHubAccess();
+        if (access && !access.has_stamp_access) {
+          renderNoStaffAccess(access, error?.message || '');
+          return;
+        }
+        [me, policy] = await Promise.all([api.rpc('whoami'), api.rpc('get_policy')]);
+        hasActiveAuthScreen = true;
+        if (access && !access.is_operations) {
+          const allowed = new Set((access.assigned_sessions || []).map(s => s.id));
+          if (workspace.sessionId && !allowed.has(workspace.sessionId)) {
+            workspace.sessionId = access.assigned_sessions?.[0]?.id || '';
+            workspace.studentId = '';
+            workspaceStore.save({ sessionId: workspace.sessionId, studentId: '' });
+          }
+        }
+        renderHeaderUser();
+        renderBanners();
+        renderNav();
+        await switchTab(workspace.tab);
+      } catch (recheckErr) {
+        if (recheckErr.auth) {
+          await api.signOut();
+          handleSignedOut();
+        } else if (isForbiddenError(recheckErr)) {
+          renderNoStaffAccess(null, recheckErr.message || error?.message || '');
+        }
+      } finally {
+        checkingAccess = null;
+      }
+    })();
+    return checkingAccess;
+  }
+
   async function loadAuthenticatedApp() {
     if (!api.session) {
-      renderSignIn();
+      handleSignedOut();
       return;
     }
     if (mustSetPassword) {
@@ -502,7 +676,13 @@ function bootApp() {
       return;
     }
     try {
+      const access = await fetchHubAccess();
+      if (access && !access.has_stamp_access) {
+        renderNoStaffAccess(access);
+        return;
+      }
       [me, policy] = await Promise.all([api.rpc('whoami'), api.rpc('get_policy')]);
+      hasActiveAuthScreen = true;
       renderHeaderUser();
       await resolvePendingOnReconnect();
       renderBanners();
@@ -511,10 +691,9 @@ function bootApp() {
     } catch (error) {
       if (error.auth) {
         await api.signOut();
-        renderSignIn();
-      } else if (error.status === 403 || error.hint === 'forbidden') {
-        await api.signOut();
-        renderSignIn(error.message);
+        handleSignedOut();
+      } else if (isForbiddenError(error)) {
+        renderNoStaffAccess(null, error.message);
       } else if (error.network) {
         mainEl.innerHTML = `
           <section class="panel auth-card stack">
@@ -524,6 +703,8 @@ function bootApp() {
           </section>
         `;
         mainEl.querySelector('#retry-boot').addEventListener('click', loadAuthenticatedApp);
+      } else if (config.environment !== 'Local dev') {
+        renderNoStaffAccess(null, error.message);
       } else {
         renderSignIn(error.message);
       }

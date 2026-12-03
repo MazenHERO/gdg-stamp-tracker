@@ -11,8 +11,8 @@ await mkdir(distDir, { recursive: true });
 await cp(publicDir, distDir, { recursive: true });
 
 const config = {
-  supabaseUrl: process.env.SUPABASE_URL || '',
-  supabaseKey: process.env.SUPABASE_PUBLISHABLE_KEY || '',
+  supabaseUrl: process.env.SUPABASE_URL || 'https://chrtqjkiisonqyfovcih.supabase.co',
+  supabaseKey: process.env.SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_zvszN9bdzb_WlrkhrKlzug_bR9xamoX',
   hubUrl: process.env.HUB_URL || 'https://mazenhero.github.io/gdg-aastmt-hub/',
   environment: process.env.APP_ENV || 'Production',
 };

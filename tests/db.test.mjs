@@ -199,3 +199,119 @@ test('operations cannot lock themselves out', async () => {
   const saved = await callRpc(db, ops, 'save_staff', { p_email: 'nobody@test', p_display_name: 'Now staff', p_role: 'instructor', p_active: true });
   assert.equal(saved.role, 'instructor');
 });
+
+test('direct table access to shared Hub identity and assignment tables is denied for authenticated and anon', async () => {
+  const tables = [
+    'user_profiles',
+    'staff_permissions',
+    'track_catalog',
+    'track_assignments',
+    'session_assignment_history',
+    'staff_invitations',
+  ];
+  for (const role of ['authenticated', 'anon']) {
+    for (const table of tables) {
+      await db.exec('begin');
+      await db.exec(`set local role ${role}`);
+      await assert.rejects(db.query(`select * from public.${table}`), /permission denied/);
+      await db.exec('rollback');
+    }
+  }
+});
+
+test('my_hub_access returns access summary for unassigned users, instructors, and operations', async () => {
+  const plainUser = await addUser(db, { email: 'plain@test', name: 'Plain User' });
+  const plainAccess = await callRpc(db, plainUser, 'my_hub_access');
+  assert.equal(plainAccess.has_stamp_access, false);
+  assert.equal(plainAccess.has_staff_access, false);
+  assert.equal(plainAccess.has_attendance_access, false);
+  assert.equal(plainAccess.is_active_staff, false);
+  assert.deepEqual(plainAccess.assigned_tracks, []);
+  assert.deepEqual(plainAccess.assigned_sessions, []);
+
+  // Laila is an active instructor with no assigned sessions or tracks yet.
+  const lailaAccess = await callRpc(db, laila, 'my_hub_access');
+  assert.equal(lailaAccess.is_active_staff, true);
+  assert.equal(lailaAccess.has_stamp_access, false);
+  assert.equal(lailaAccess.has_staff_access, false);
+  assert.deepEqual(lailaAccess.assigned_sessions, []);
+
+  // Grant Karim a canonical track assignment and verify my_hub_access returns both tracks and sessions.
+  await db.query(
+    `insert into public.track_assignments (user_id, track_slug, assigned_by) values ($1, 'full-stack', $2)`,
+    [karim, ops],
+  );
+  const karimAccess = await callRpc(db, karim, 'my_hub_access');
+  assert.equal(karimAccess.has_stamp_access, true);
+  assert.equal(karimAccess.has_staff_access, true);
+  assert.equal(karimAccess.has_attendance_access, true);
+  assert.equal(karimAccess.assigned_tracks.length, 1);
+  assert.equal(karimAccess.assigned_tracks[0].slug, 'full-stack');
+  assert.ok(karimAccess.assigned_sessions.some(s => s.id === demoSession));
+  assert.ok(karimAccess.assigned_sessions.some(s => s.id === liveSession));
+
+  const opsAccess = await callRpc(db, ops, 'my_hub_access');
+  assert.equal(opsAccess.is_operations, true);
+  assert.equal(opsAccess.has_stamp_access, true);
+  assert.equal(opsAccess.has_staff_access, true);
+});
+
+test('revoking session assignment or staff access records audit fields, blocks instructor RPCs, and preserves other staff and ledger history', async () => {
+  await callRpc(db, ops, 'set_assignment', { p_session_id: demoSession, p_staff_id: laila, p_assigned: true });
+  const currentPolicy = await callRpc(db, ops, 'get_policy');
+  const awardTypeId = currentPolicy.award_types[0].id;
+  const student = await find('DEMO-0002', laila, demoSession);
+  const lailaAward = await award(laila, student.id, awardTypeId, demoSession);
+  assert.equal(lailaAward.after, 1);
+
+  // Revoke Laila's assignment to demoSession.
+  await callRpc(db, ops, 'set_assignment', { p_session_id: demoSession, p_staff_id: laila, p_assigned: false });
+  const histRows = await db.query(
+    `select revoked_by, revoked_at from public.session_assignment_history
+     where session_id = $1 and user_id = $2 order by assigned_at desc limit 1`,
+    [demoSession, laila],
+  );
+  assert.equal(histRows.rows[0].revoked_by, ops);
+  assert.ok(histRows.rows[0].revoked_at);
+
+  await rejects(callRpc(db, laila, 'search_students', { p_session_id: demoSession, p_query: 'DEMO-0002' }), /not assigned/);
+  await rejects(callRpc(db, laila, 'student_card', { p_session_id: demoSession, p_student_id: student.id }), /not assigned/);
+  await rejects(award(laila, student.id, awardTypeId, demoSession), /not assigned/);
+  await rejects(callRpc(db, laila, 'undo_entry', { p_request_id: rid(), p_entry_id: lailaAward.entry_id, p_reason: 'Late undo' }), /not assigned/);
+  assert.equal((await callRpc(db, laila, 'my_hub_access')).has_stamp_access, false);
+
+  // Karim remains assigned and ledger history is preserved.
+  const karimCard = await callRpc(db, karim, 'student_card', { p_session_id: demoSession, p_student_id: student.id });
+  assert.equal(karimCard.total, 1);
+  assert.ok(karimCard.entries.some(e => e.entry_id === lailaAward.entry_id));
+
+  // Revoke Karim's staff access completely.
+  await callRpc(db, ops, 'save_staff', { p_email: 'karim@test', p_display_name: 'Karim', p_role: 'instructor', p_active: false });
+  const permRows = await db.query(
+    `select active, revoked_by, revoked_at from public.staff_permissions where user_id = $1`,
+    [karim],
+  );
+  assert.equal(permRows.rows[0].active, false);
+  assert.equal(permRows.rows[0].revoked_by, ops);
+  assert.ok(permRows.rows[0].revoked_at);
+
+  const karimAssignHist = await db.query(
+    `select revoked_by, revoked_at from public.session_assignment_history where user_id = $1 and session_id = $2`,
+    [karim, demoSession],
+  );
+  assert.equal(karimAssignHist.rows[0].revoked_by, ops);
+  assert.ok(karimAssignHist.rows[0].revoked_at);
+
+  await rejects(callRpc(db, karim, 'search_students', { p_session_id: demoSession, p_query: 'DEMO-0002' }), /not set up/);
+  await rejects(callRpc(db, karim, 'student_card', { p_session_id: demoSession, p_student_id: student.id }), /not set up/);
+  await rejects(award(karim, student.id, awardTypeId, demoSession), /not set up/);
+  await rejects(callRpc(db, karim, 'undo_entry', { p_request_id: rid(), p_entry_id: lailaAward.entry_id, p_reason: 'Blocked' }), /not set up/);
+  const karimAfter = await callRpc(db, karim, 'my_hub_access');
+  assert.equal(karimAfter.has_stamp_access, false);
+  assert.equal(karimAfter.has_staff_access, false);
+
+  // Operations still sees preserved ledger history.
+  const opsHist = await callRpc(db, ops, 'student_history', { p_student_id: student.id });
+  assert.equal(opsHist.total, 1);
+  assert.ok(opsHist.entries.some(e => e.entry_id === lailaAward.entry_id));
+});
