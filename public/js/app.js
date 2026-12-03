@@ -4,6 +4,7 @@ import { escapeHtml, formatAwardSummary, pluralStamps, workspaceStore } from './
 import { renderPolicyView } from './policy-view.js';
 import { createStampView } from './stamp-view.js';
 import { createOpsView } from './ops-view.js';
+import { createActivitiesView } from './activities-view.js';
 
 const config = window.STAMP_TRACKER_CONFIG || {};
 const mainEl = document.getElementById('main');
@@ -343,6 +344,7 @@ function bootApp() {
     if (me?.role === 'operations') {
       return [
         { id: 'stamp', label: 'Stamp' },
+        { id: 'activities', label: 'Activities' },
         { id: 'roster', label: 'Roster' },
         { id: 'sessions', label: 'Sessions' },
         { id: 'staff', label: 'Staff' },
@@ -397,8 +399,17 @@ function bootApp() {
         workspace,
         showToast,
         openUndoModal,
+        openModal,
+        closeModal,
         onForbidden: handleForbidden,
         onPendingChange: async () => renderBanners(),
+      });
+    } else if (tab === 'activities') {
+      activeView = createActivitiesView({
+        container: mainEl,
+        api,
+        showToast,
+        onForbidden: handleForbidden,
       });
     } else if (tab === 'rules') {
       renderPolicyView({

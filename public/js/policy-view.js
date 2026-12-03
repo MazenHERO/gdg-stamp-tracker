@@ -22,9 +22,14 @@ export function renderPolicyView({ container, policy, me, api, onPolicyUpdated, 
       ? ` (${formatCairoDate(policy.period_starts_on)} – ${formatCairoDate(policy.period_ends_on)})`
       : '';
     limitPills.push(`${policy.period_label || 'Period'} cap: ${policy.period_cap}${range}`);
+  } else if (policy.period_label) {
+    const range = policy.period_starts_on && policy.period_ends_on
+      ? ` (${formatCairoDate(policy.period_starts_on)} – ${formatCairoDate(policy.period_ends_on)})`
+      : '';
+    limitPills.push(`Cycle: ${policy.period_label}${range}`);
   }
   if (policy.card_size != null) {
-    limitPills.push(`Card size: ${policy.card_size} stamps${policy.full_card_blocks ? ' (stops when full)' : ''}`);
+    limitPills.push(`Card size: ${policy.card_size} ${policy.card_size === 1 ? 'stamp' : 'stamps'}${policy.full_card_blocks ? ' (stops when full)' : ''}`);
   }
 
   const awardRows = (policy.award_types || []).map(a => `
@@ -258,10 +263,10 @@ function renderPublishSection(policy) {
 
           <div class="grid-2">
             <label class="field">Card size (stamps, optional)
-              <input type="number" name="card_size" min="1" max="500" placeholder="e.g. 10">
+              <input type="number" name="card_size" min="1" max="500" placeholder="e.g. 6">
             </label>
             <label class="field">Max stamps per session (optional)
-              <input type="number" name="session_cap" min="1" max="500" placeholder="Leave blank if unlimited">
+              <input type="number" name="session_cap" min="1" max="500" placeholder="e.g. 1 (leave blank if unlimited)">
             </label>
           </div>
 

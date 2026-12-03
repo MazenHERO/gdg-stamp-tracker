@@ -36,3 +36,30 @@ test('exports escape quotes and neutralise formulas but keep numbers', () => {
   const csv = toCsv([{ a: '=HYPERLINK("x")', b: -1, c: '0042' }], [{ label: 'A', key: 'a' }, { label: 'B', key: 'b' }, { label: 'C', key: 'c' }]);
   assert.equal(csv, '\uFEFFA,B,C\r\n"\'=HYPERLINK(""x"")",-1,0042\r\n');
 });
+
+test('supports Member ID and optional Card Date headers', () => {
+  const withDate = buildRoster('Member ID,Name,Card Date\r\n00412,Mariam,2026-10-15\n00413,Omar,15/10/2026\n00415,Salma,\n');
+  assert.equal(withDate.counts.problems, 0);
+  assert.equal(withDate.rows.length, 3);
+  assert.deepEqual(
+    [withDate.rows[0].student_code, withDate.rows[0].full_name, withDate.rows[0].card_issued_on],
+    ['00412', 'Mariam', '2026-10-15'],
+  );
+  assert.deepEqual(
+    [withDate.rows[1].student_code, withDate.rows[1].full_name, withDate.rows[1].card_issued_on],
+    ['00413', 'Omar', '2026-10-15'],
+  );
+  assert.equal(withDate.rows[2].student_code, '00415');
+  assert.equal(withDate.rows[2].full_name, 'Salma');
+  assert.ok(!withDate.rows[2].card_issued_on);
+
+  const badDate = buildRoster('Member ID,Name,Card Date\n00416,Ali,2026-02-30\n');
+  assert.equal(badDate.counts.problems, 1);
+  assert.match(badDate.rows[0].problems[0], /Card issue date/);
+
+  const withoutDate = buildRoster('Member ID,Name\n00414,Youssef\n');
+  assert.equal(withoutDate.counts.problems, 0);
+  assert.equal(withoutDate.rows[0].student_code, '00414');
+  assert.equal(withoutDate.rows[0].full_name, 'Youssef');
+  assert.ok(!withoutDate.rows[0].card_issued_on);
+});

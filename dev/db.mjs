@@ -49,7 +49,10 @@ export function callRpc(db, userId, fn, args = {}) {
     if (!/^[a-z_][a-z0-9_]*$/.test(fn)) throw Object.assign(new Error('Unknown function'), { code: 'PGRST202' });
     const keys = Object.keys(args);
     for (const key of keys) if (!/^p_[a-z0-9_]+$/.test(key)) throw Object.assign(new Error(`Bad argument ${key}`), { code: 'PGRST202' });
-    const values = keys.map(k => (args[k] !== null && typeof args[k] === 'object') ? JSON.stringify(args[k]) : args[k] ?? null);
+    const values = keys.map(k => {
+      if (Array.isArray(args[k]) && /^p_.*_ids$/.test(k)) return `{${args[k].join(',')}}`;
+      return (args[k] !== null && typeof args[k] === 'object') ? JSON.stringify(args[k]) : args[k] ?? null;
+    });
     const named = keys.map((k, i) => `${k} => $${i + 1}`).join(', ');
     await db.exec('begin');
     try {

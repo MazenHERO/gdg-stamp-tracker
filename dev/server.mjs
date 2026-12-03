@@ -134,7 +134,7 @@ export async function startDevServer({ port = 4180, dataDir, accessTtl = 3600, q
         const body = await readBody(req);
         try {
           const result = await callRpc(db, claims?.sub ?? null, rpc[1], body);
-          if (network === 'drop-after-save' && /^(award_stamp|undo_entry|record_opening_balance)$/.test(rpc[1])) {
+          if (network === 'drop-after-save' && /^(award_stamp|award_activity|undo_entry|correct_award|record_opening_balance|record_opening_balance_v2|collect_reward)$/.test(rpc[1])) {
             network = 'online'; // one-shot: the write is committed, but the reply never arrives
             return req.socket.destroy();
           }

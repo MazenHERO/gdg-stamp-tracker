@@ -46,7 +46,11 @@ export function pluralStamps(n) {
 }
 
 export function formatAwardSummary(entry) {
-  return `${firstName(entry.student_name)} · ${entry.before} → ${entry.after} ${pluralStamps(entry.after)}.`;
+  const base = `${firstName(entry.student_name)} · ${entry.before} → ${entry.after} ${pluralStamps(entry.after)}`;
+  if (entry.kind === 'award' && entry.label) {
+    return `${base} · ${entry.label}.`;
+  }
+  return `${base}.`;
 }
 
 export function formatCairoTime(iso) {
